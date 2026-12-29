@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 SERVER_PATH = Path(__file__).resolve().parents[1] / "server.py"
@@ -450,6 +451,137 @@ class HardwareValidationTests(unittest.TestCase):
             for stream in (process.stdin, process.stdout, process.stderr):
                 if stream:
                     stream.close()
+
+
+class HardwareLeaseTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="pango-lease-test-")
+        self.root = Path(self.temporary.name).resolve()
+        self.workspace = server.Workspace(str(self.root))
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_workspace_lease_is_exclusive_and_reusable(self):
+        first = server.HardwareLease(self.workspace, "job-first", "hw_program")
+        owner = first.acquire()
+        self.assertEqual(owner["jobId"], "job-first")
+        self.assertTrue((self.root / ".xg-pango" / "hardware.lock" / "owner.json").is_file())
+        with self.assertRaises(server.PangoError) as conflict:
+            server.HardwareLease(self.workspace, "job-second", "hw_scan").acquire()
+        self.assertIn("job-first", str(conflict.exception))
+        self.assertIn("hw_program", str(conflict.exception))
+        self.assertTrue(first.release())
+        self.assertFalse((self.root / ".xg-pango" / "hardware.lock").exists())
+        replacement = server.HardwareLease(self.workspace, "job-third", "hw_scan")
+        replacement.acquire()
+        self.assertTrue(replacement.release())
+
+    def test_stale_dead_process_lease_is_recovered(self):
+        lock_dir = self.root / ".xg-pango" / "hardware.lock"
+        lock_dir.mkdir(parents=True)
+        (lock_dir / "owner.json").write_text(
+            json.dumps(
+                {
+                    "jobId": "dead-job",
+                    "action": "hw_program",
+                    "pid": 999999,
+                    "startedAt": "2026-01-01T00:00:00Z",
+                    "token": "stale-token",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.object(server, "_pid_alive", return_value=False):
+            lease = server.HardwareLease(self.workspace, "live-job", "hw_scan")
+            owner = lease.acquire()
+        self.assertEqual(owner["jobId"], "live-job")
+        self.assertTrue(lease.release())
+
+    def test_cleanup_kills_only_processes_created_by_hardware_job(self):
+        jobs = server.JobManager(self.workspace)
+        job = server.Job(
+            jobs,
+            "pango-cleanup-test",
+            self.root,
+            None,
+            "hw_scan",
+            [
+                {
+                    "name": "scan",
+                    "command": ["cdt_cfg_shell.exe"],
+                    "pid": 30,
+                    "status": "timeout",
+                }
+            ],
+            60,
+            None,
+        )
+        job.status = "timeout"
+        job.hardware_baseline_processes = {
+            "cdt_js.exe": {10},
+            "cdt_dbg.exe": set(),
+            "cdt_cfg_shell.exe": set(),
+        }
+        current = {
+            "cdt_js.exe": {10, 20},
+            "cdt_dbg.exe": set(),
+            "cdt_cfg_shell.exe": {30},
+        }
+        with (
+            mock.patch.object(server, "_image_pids", side_effect=lambda image: current[image]),
+            mock.patch.object(server, "_pid_alive", return_value=True),
+            mock.patch.object(server, "_terminate_process_tree", return_value=True) as terminate,
+            mock.patch.object(server, "_wait_jtag_server_closed", return_value=True),
+        ):
+            result = server.cleanup_hardware_job(job)
+        killed_pids = {call.args[0] for call in terminate.call_args_list}
+        self.assertEqual(killed_pids, {20, 30})
+        self.assertNotIn(10, killed_pids)
+        self.assertTrue(result["attempted"])
+        self.assertTrue(result["portReleased"])
+        self.assertEqual(len(result["killed"]), 2)
+
+    def test_timed_out_hardware_job_cleans_up_and_releases_lease(self):
+        jobs = server.JobManager(self.workspace)
+        lease = server.HardwareLease(self.workspace, "timeout-test", "hw_scan")
+        lease.acquire()
+        job = server.Job(
+            jobs,
+            "timeout-test",
+            self.root,
+            None,
+            "hw_scan",
+            [
+                {
+                    "name": "timeout",
+                    "command": [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        "import time; time.sleep(10)",
+                    ],
+                    "status": "queued",
+                }
+            ],
+            1,
+            None,
+        )
+        job.hardware_lease = lease
+        job.hardware_baseline_processes = {
+            image: set() for image in server.HARDWARE_PROCESS_IMAGES
+        }
+        with mock.patch.object(
+            server,
+            "cleanup_hardware_job",
+            return_value={"attempted": True, "killed": [], "portReleased": True},
+        ) as cleanup:
+            jobs.start(job)
+            self.assertTrue(job.finished_event.wait(8))
+        self.assertEqual(job.status, "timeout")
+        cleanup.assert_called_once_with(job)
+        self.assertTrue(job.cleanup["leaseReleased"])
+        self.assertFalse((self.root / ".xg-pango" / "hardware.lock").exists())
 
 
 def make_fic_text(

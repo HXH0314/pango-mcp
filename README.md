@@ -46,7 +46,8 @@
 - 白名单排除一次性编程与不可逆操作：`cfg_program_user_efuse`、`cfg_efuse_lock`、`cfg_debug_operate` 模式 48/49（禁用 JTAG）。`source`、`cfg_close`/`dbg_close` 不允许出现在脚本中（连接与关闭由 MCP 自动补全）。
 - `pango_hw_execute` 每行一条命令，禁止 `$`、`[`、`]`、`;`、反斜杠；同一脚本不得混用 `cfg_*` 与 `dbg_*`。
 - `cdt_dbg` 批处理扫链和 Tcl 命令出错时会弹出官方确认/错误对话框；MCP 为 dbg 任务启动 `jtag_dialog_watcher.ps1`（UI Automation）自动点击 OK/确定 以放行官方批处理流程，硬件证据仍取自工具日志。任务结束后自动清理残留 `cdt_dbg` 进程。
-- 硬件任务互斥：同一时间只允许一个硬件任务；检测到 Fabric Debugger/Configuration GUI（`cdt_dbg.exe`/`cdt_cfg.exe`）占用时拒绝启动。任务开始前会复位残留 JtagServer（端口 65420），避免连到正在退出的服务导致空扫链。
+- 硬件任务互斥：同一工作区通过 `.xg-pango/hardware.lock/owner.json` 取得跨 MCP 进程独占租约，同一时间只允许一个紫光硬件任务；检测到 Fabric Debugger/Configuration GUI（`cdt_dbg.exe`/`cdt_cfg.exe`）占用时拒绝启动。任务开始前会复位残留 JtagServer（端口 65420），避免连到正在退出的服务导致空扫链。租约在正常完成、取消、超时或异常退出后释放；进程崩溃留下的失效锁会在确认持有 PID 已结束后清理。该锁仅覆盖同一工作区的 Pango MCP，不替代后续跨 AMD/Pango 的公共硬件监督层。
+- 超时和取消清理：任务启动前记录已有 `cdt_js.exe`、`cdt_dbg.exe`、`cdt_cfg_shell.exe` PID；超时、取消或失败时终止本任务进程树并只清理本任务新产生的同组进程，避免误杀其他会话或既有服务，并等待 JtagServer 端口释放。任务快照的 `cleanup` 返回 `attempted`、`killed`、`portReleased`、`leaseReleased`，原始结果和日志继续保留。
 - `pango_hw_scan/program/flash/execute/fla_list/fla_capture` 均支持可选 `cableFrequency`（15Mhz…100Khz）。默认频率扫链出现 `No devices detected` 时可改用 `1Mhz`；dbg 任务会先在 cfg 预热阶段执行 `cfg_set_cable_property` 再扫链。
 - FLA 参数全部结构化：`buses`、`triggerUnits`、`triggerCondition`（`TU0 && TU1` / `TU0->TU1` 等受限表达式）、`storageCondition`、`captureType/samples/windows/position`、`waveNames`、`format`（`txt/ascii/vcd`）、`output`。MCP 只生成白名单内的 `dbg_fla_*` 脚本，不接受自由注入 Tcl。
 - FLA 波形只能导出到工作区受控目录 `.xg-pango/fla/` 下（不得覆盖已有文件，扩展名须与 `format` 一致）；返回 `details.fla` 与 `hardware.fla`（含 `waveform.path/bytes/sha256`、总线 JSON 解析、`triggerSuccessful`（来自日志 `Core N trigger successful`）、`captureCommandSucceeded`、`exportCommandSucceeded`、真实日志）。FLA 不写 Flash、不生成/下载位流，但会改变调试核状态，工具标注为 `readOnlyHint=false`、`destructiveHint=true`。

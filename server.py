@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -34,13 +35,19 @@ COMPANY_WEBSITE = "https://www.xgxs-tech.com"
 PROJECT_NAME = "Xg-Stellar Pango MCP"
 LICENSE_ID = "MIT"
 SERVER_NAME = PROJECT_NAME
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.3.1"
 PROTOCOL_VERSION = "2024-11-05"
 CONFIG_DIR = ".xg-pango"
 CONFIG_FILE = "project.json"
 SETUP_FILE = "setup.tcl"
 APPLIED_HASH_FILE = "applied-config.sha256"
 JOBS_DIR = "jobs"
+HARDWARE_LOCK_DIR = "hardware.lock"
+HARDWARE_PROCESS_IMAGES = (
+    "cdt_js.exe",
+    "cdt_dbg.exe",
+    "cdt_cfg_shell.exe",
+)
 
 PDS_ACTIONS = (
     "compile",
@@ -99,6 +106,106 @@ def decode_output(data: bytes) -> str:
         except (UnicodeDecodeError, LookupError):
             pass
     return data.decode("utf-8", "replace")
+
+
+class HardwareLease:
+    """Workspace-scoped cross-process lease for the Pango JTAG cable."""
+
+    def __init__(self, workspace: Workspace, job_id: str, action: str):
+        self.workspace = workspace
+        self.job_id = job_id
+        self.action = action
+        self.lock_dir = workspace.root / CONFIG_DIR / HARDWARE_LOCK_DIR
+        self.owner_path = self.lock_dir / "owner.json"
+        self.token = uuid.uuid4().hex
+        self.held = False
+        self.owner: dict[str, Any] = {}
+
+    def _read_owner(self) -> dict[str, Any] | None:
+        try:
+            value = json.loads(self.owner_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    @staticmethod
+    def _describe(owner: dict[str, Any]) -> str:
+        return (
+            f"job={owner.get('jobId', 'unknown')}, action={owner.get('action', 'unknown')}, "
+            f"pid={owner.get('pid', 'unknown')}, startedAt={owner.get('startedAt', 'unknown')}"
+        )
+
+    def acquire(self) -> dict[str, Any]:
+        if self.held:
+            return self.owner
+        self.lock_dir.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(3):
+            try:
+                self.lock_dir.mkdir()
+            except FileExistsError:
+                owner = self._read_owner()
+                if owner:
+                    try:
+                        pid = int(owner.get("pid", 0))
+                    except (TypeError, ValueError):
+                        pid = 0
+                    if pid > 0 and _pid_alive(pid):
+                        raise PangoError(
+                            "Pango hardware is busy; another MCP process owns the JTAG cable "
+                            f"({self._describe(owner)}). Wait for that job to finish or cancel it."
+                        )
+                else:
+                    try:
+                        age = time.time() - self.lock_dir.stat().st_mtime
+                    except OSError:
+                        age = 999
+                    if age < 10:
+                        raise PangoError(
+                            "Pango hardware lock is being acquired by another process; retry shortly."
+                        )
+                stale = self.lock_dir.with_name(
+                    f"{HARDWARE_LOCK_DIR}.stale-{uuid.uuid4().hex[:8]}"
+                )
+                try:
+                    self.lock_dir.rename(stale)
+                except OSError:
+                    continue
+                shutil.rmtree(stale, ignore_errors=True)
+                continue
+
+            owner = {
+                "schemaVersion": 1,
+                "jobId": self.job_id,
+                "action": self.action,
+                "pid": os.getpid(),
+                "startedAt": utc_now(),
+                "startedAtEpoch": time.time(),
+                "token": self.token,
+                "workspace": str(self.workspace.root),
+            }
+            try:
+                atomic_write(self.owner_path, json_bytes(owner))
+            except Exception:
+                shutil.rmtree(self.lock_dir, ignore_errors=True)
+                raise
+            self.owner = owner
+            self.held = True
+            return owner
+        raise PangoError("Could not acquire the Pango hardware lock; retry after active jobs finish.")
+
+    def release(self) -> bool:
+        if not self.held:
+            return False
+        self.held = False
+        owner = self._read_owner()
+        if owner and owner.get("token") not in (None, self.token):
+            return False
+        try:
+            self.owner_path.unlink(missing_ok=True)
+            shutil.rmtree(self.lock_dir, ignore_errors=False)
+            return True
+        except OSError:
+            return False
 
 
 def tcl_braced(value: str, name: str) -> str:
@@ -260,6 +367,12 @@ class PangoInstallation:
             "configurationShell": str(self.cfg_shell.resolve()) if self.cfg_shell else None,
             "fabricDebugger": str(self.dbg.resolve()) if self.dbg else None,
             "jtagServer": str(self.jtag_server.resolve()) if self.jtag_server else None,
+            "hardwareLock": {
+                "scope": "workspace",
+                "crossProcess": True,
+                "path": str(self.workspace.root / CONFIG_DIR / HARDWARE_LOCK_DIR),
+                "staleRecovery": "dead-pid",
+            },
             "supportedHardwareOperations": {
                 "jtagScan": hardware_ready,
                 "devicePropertyReadback": hardware_ready,
@@ -620,6 +733,9 @@ class Job:
         self.process: subprocess.Popen[bytes] | None = None
         self.cancel_event = threading.Event()
         self.finished_event = threading.Event()
+        self.hardware_lease: HardwareLease | None = None
+        self.hardware_baseline_processes: dict[str, set[int]] = {}
+        self.cleanup: dict[str, Any] | None = None
 
     def snapshot(self, tail_lines: int = 60) -> dict[str, Any]:
         log_tail = read_tail(self.log_path, tail_lines)
@@ -649,6 +765,8 @@ class Job:
         }
         if self.details is not None:
             result["details"] = self.details
+        if self.cleanup is not None:
+            result["cleanup"] = self.cleanup
         if self.action.startswith("hw_"):
             result["hardware"] = hw_summary(read_tail(self.log_path, 400, 256 * 1024))
             augment_fla_hardware(self.manager.workspace, result)
@@ -671,6 +789,7 @@ class Job:
                     "steps": self.steps,
                     "pid": self.process.pid if self.process else None,
                     "details": self.details,
+                    "cleanup": self.cleanup,
                 }
             ),
         )
@@ -679,10 +798,10 @@ class Job:
         self.cancel_event.set()
         process = self.process
         if process and process.poll() is None:
+            _terminate_process_tree(process.pid)
             try:
-                process.terminate()
                 process.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
+            except subprocess.TimeoutExpired:
                 try:
                     process.kill()
                 except OSError:
@@ -734,10 +853,10 @@ class Job:
                             self.status = "cancelled"
                             return
                         if deadline is not None and time.monotonic() >= deadline:
+                            _terminate_process_tree(self.process.pid)
                             try:
-                                self.process.terminate()
                                 self.process.wait(timeout=5)
-                            except (OSError, subprocess.TimeoutExpired):
+                            except subprocess.TimeoutExpired:
                                 try:
                                     self.process.kill()
                                 except OSError:
@@ -790,6 +909,23 @@ class Job:
                 self.steps[self.current_step]["status"] = "failed"
                 self.steps[self.current_step]["error"] = str(error)
         finally:
+            if self.process and self.process.poll() is None:
+                _terminate_process_tree(self.process.pid)
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if self.action.startswith("hw_"):
+                try:
+                    self.cleanup = cleanup_hardware_job(self)
+                except Exception as error:
+                    self.cleanup = {
+                        "attempted": True,
+                        "error": str(error),
+                        "leaseReleased": False,
+                    }
+                if self.hardware_lease is not None:
+                    self.cleanup["leaseReleased"] = self.hardware_lease.release()
             self.finished_at = utc_now()
             self.persist()
             self.finished_event.set()
@@ -1367,8 +1503,16 @@ def hw_summary(text: str) -> dict[str, Any]:
 
 
 def _pid_alive(pid: int) -> bool:
-    if os.name != "nt":
+    if pid <= 0:
         return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
     kernel32 = ctypes.windll.kernel32
     handle = kernel32.OpenProcess(0x1000, False, pid)
     if not handle:
@@ -1379,6 +1523,102 @@ def _pid_alive(pid: int) -> bool:
         return bool(ok) and code.value == 259
     finally:
         kernel32.CloseHandle(handle)
+
+
+def _terminate_process_tree(pid: int, timeout: int = 15) -> bool:
+    if not _pid_alive(pid):
+        return False
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return True
+        except (OSError, subprocess.SubprocessError):
+            return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except OSError:
+        return False
+
+
+def _image_pids(image: str) -> set[int]:
+    if os.name != "nt":
+        return set()
+    try:
+        completed = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    found: set[int] = set()
+    for line in decode_output(completed.stdout).splitlines():
+        if image.lower() not in line.lower():
+            continue
+        fields = [part.strip().strip('"') for part in line.split('","')]
+        if len(fields) >= 2 and fields[1].isdigit():
+            found.add(int(fields[1]))
+    return found
+
+
+def snapshot_hardware_processes() -> dict[str, set[int]]:
+    return {image: _image_pids(image) for image in HARDWARE_PROCESS_IMAGES}
+
+
+def _wait_jtag_server_closed(seconds: float = 10.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while True:
+        if not jtag_server_port_open():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
+def cleanup_hardware_job(job: "Job") -> dict[str, Any]:
+    attempted = job.status != "passed"
+    killed: list[dict[str, Any]] = []
+    if attempted:
+        protected = set()
+        for ids in job.hardware_baseline_processes.values():
+            protected.update(ids)
+        candidates: list[tuple[int, str]] = []
+        if job.process is not None and job.process.poll() is None:
+            candidates.append((job.process.pid, "job-process"))
+        for step in job.steps:
+            pid = step.get("pid")
+            if isinstance(pid, int) and pid not in protected:
+                candidates.append((pid, "step"))
+        for image in HARDWARE_PROCESS_IMAGES:
+            baseline = job.hardware_baseline_processes.get(image, set())
+            for pid in sorted(_image_pids(image) - baseline):
+                candidates.append((pid, image))
+        seen: set[int] = set()
+        for pid, source in candidates:
+            if pid in seen or pid in protected or not _pid_alive(pid):
+                continue
+            seen.add(pid)
+            if _terminate_process_tree(pid):
+                killed.append({"pid": pid, "source": source})
+    port_released = _wait_jtag_server_closed(0.0 if not attempted else 10.0)
+    return {
+        "attempted": attempted,
+        "killed": killed,
+        "portReleased": port_released,
+    }
 
 
 def _watch_dbg_job(job: "Job", timeout: int) -> None:
@@ -1416,28 +1656,6 @@ def _watch_dbg_job(job: "Job", timeout: int) -> None:
                     watcher.kill()
                 except OSError:
                     pass
-        if os.name == "nt":
-            for step in job.steps:
-                command = step.get("command") or []
-                pid = step.get("pid")
-                if (
-                    command
-                    and pid
-                    and Path(command[0]).name.lower() == "cdt_dbg.exe"
-                    and _pid_alive(pid)
-                ):
-                    try:
-                        subprocess.run(
-                            ["taskkill", "/F", "/PID", str(pid)],
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=15,
-                            check=False,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                        )
-                    except (OSError, subprocess.SubprocessError):
-                        pass
 
     threading.Thread(target=supervise, daemon=True, name=f"watch-{job.id}").start()
 
@@ -1463,78 +1681,90 @@ def start_hw_job(
     ensure_hw_idle(jobs)
     job_id = "pango-hw-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     hw_dir = workspace.root / CONFIG_DIR / HW_JOBS_DIR / job_id
-    hw_dir.mkdir(parents=True, exist_ok=False)
-    reset_jtag_server(installation.cfg_shell, hw_dir)
-    steps: list[dict[str, Any]] = []
-    if dbg_script is not None:
-        warmup_path = hw_dir / "warmup.tcl"
-        warmup_lines = [HW_CONNECT]
-        if cable_frequency:
-            warmup_lines.append(
-                f"cfg_set_cable_property -index 0 -freq {cable_frequency}"
+    lease = HardwareLease(workspace, job_id, action)
+    lease.acquire()
+    job_started = False
+    try:
+        hw_dir.mkdir(parents=True, exist_ok=False)
+        reset_jtag_server(installation.cfg_shell, hw_dir)
+        baseline_processes = snapshot_hardware_processes()
+        steps: list[dict[str, Any]] = []
+        if dbg_script is not None:
+            warmup_path = hw_dir / "warmup.tcl"
+            warmup_lines = [HW_CONNECT]
+            if cable_frequency:
+                warmup_lines.append(
+                    f"cfg_set_cable_property -index 0 -freq {cable_frequency}"
+                )
+            warmup_lines.extend(["cfg_scan_chain", "cfg_close"])
+            atomic_write(
+                warmup_path,
+                "\n".join(warmup_lines).encode("utf-8"),
             )
-        warmup_lines.extend(["cfg_scan_chain", "cfg_close"])
-        atomic_write(
-            warmup_path,
-            "\n".join(warmup_lines).encode("utf-8"),
-        )
-        steps.append(
-            {
-                "name": "cfg-warmup",
-                "mode": "hardware",
-                "command": [
-                    str(installation.cfg_shell),
-                    "-file", str(warmup_path),
-                    "-work_dir", str(hw_dir),
-                ],
-                "status": "queued",
-            }
-        )
-        script_path = hw_dir / "debug.tcl"
-        atomic_write(script_path, ("\n".join(dbg_script) + "\n").encode("utf-8"))
-        steps.append(
-            {
-                "name": action,
-                "mode": "hardware",
-                "command": [str(installation.dbg), "-file", str(script_path)],
-                "status": "queued",
-            }
-        )
-        cleanup_path = hw_dir / "cleanup.tcl"
-        atomic_write(
-            cleanup_path,
-            "\n".join([HW_CONNECT, "cfg_disconnect", "cfg_close"]).encode("utf-8"),
-        )
-        steps.append(
-            {
-                "name": "cfg-cleanup",
-                "mode": "hardware",
-                "command": [
-                    str(installation.cfg_shell),
-                    "-file", str(cleanup_path),
-                    "-work_dir", str(hw_dir),
-                ],
-                "status": "queued",
-                "runAlways": True,
-            }
-        )
-    else:
-        script_path = hw_dir / "script.tcl"
-        atomic_write(script_path, ("\n".join(script_lines) + "\n").encode("utf-8"))
-        steps.append(
-            {
-                "name": action,
-                "mode": "hardware",
-                "command": [
-                    str(installation.cfg_shell),
-                    "-file", str(script_path),
-                    "-work_dir", str(hw_dir),
-                ],
-                "status": "queued",
-            }
-        )
-    job = Job(jobs, job_id, hw_dir, None, action, steps, timeout, None, details)
-    jobs.start(job)
+            steps.append(
+                {
+                    "name": "cfg-warmup",
+                    "mode": "hardware",
+                    "command": [
+                        str(installation.cfg_shell),
+                        "-file", str(warmup_path),
+                        "-work_dir", str(hw_dir),
+                    ],
+                    "status": "queued",
+                }
+            )
+            script_path = hw_dir / "debug.tcl"
+            atomic_write(script_path, ("\n".join(dbg_script) + "\n").encode("utf-8"))
+            steps.append(
+                {
+                    "name": action,
+                    "mode": "hardware",
+                    "command": [str(installation.dbg), "-file", str(script_path)],
+                    "status": "queued",
+                }
+            )
+            cleanup_path = hw_dir / "cleanup.tcl"
+            atomic_write(
+                cleanup_path,
+                "\n".join([HW_CONNECT, "cfg_disconnect", "cfg_close"]).encode("utf-8"),
+            )
+            steps.append(
+                {
+                    "name": "cfg-cleanup",
+                    "mode": "hardware",
+                    "command": [
+                        str(installation.cfg_shell),
+                        "-file", str(cleanup_path),
+                        "-work_dir", str(hw_dir),
+                    ],
+                    "status": "queued",
+                    "runAlways": True,
+                }
+            )
+        else:
+            script_path = hw_dir / "script.tcl"
+            atomic_write(script_path, ("\n".join(script_lines) + "\n").encode("utf-8"))
+            steps.append(
+                {
+                    "name": action,
+                    "mode": "hardware",
+                    "command": [
+                        str(installation.cfg_shell),
+                        "-file", str(script_path),
+                        "-work_dir", str(hw_dir),
+                    ],
+                    "status": "queued",
+                }
+            )
+        job = Job(jobs, job_id, hw_dir, None, action, steps, timeout, None, details)
+        job.hardware_lease = lease
+        job.hardware_baseline_processes = baseline_processes
+        jobs.start(job)
+        job_started = True
+    except Exception:
+        if not job_started:
+            lease.release()
+        raise
     if dbg_script is not None:
         _watch_dbg_job(job, timeout)
     if wait_seconds:

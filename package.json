@@ -1,6 +1,6 @@
 {
   "name": "xg-stellar-pango-mcp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Open-source Pango Design Suite build, JTAG and FLA MCP server for Xg-Stellar",
   "type": "module",
   "license": "MIT",
