@@ -1,0 +1,22 @@
+{
+  "name": "xg-stellar-pango-mcp",
+  "version": "0.3.0",
+  "description": "Open-source Pango Design Suite build, JTAG and FLA MCP server for Xg-Stellar",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "玄戈星算（西安）科技有限公司",
+    "email": "contact@xgxs-tech.com"
+  },
+  "homepage": "https://www.xgxs-tech.com",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "check": "node --check configure.mjs && node --check tests/test_configure.mjs",
+    "test:configure": "node tests/test_configure.mjs"
+  },
+  "dependencies": {
+    "jsonc-parser": "3.3.1"
+  }
+}
