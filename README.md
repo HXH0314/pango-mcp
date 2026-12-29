@@ -6,7 +6,7 @@
 >
 > 许可证：[MIT](LICENSE)
 
-面向 Stellar 的本地 stdio MCP，封装紫光同创 **Pango Design Suite 2024.2** 的工程创建、增量构建、比特流生成、日志和产物查询，以及基于官方 Tcl 批处理接口的板卡操作（JTAG 扫链/回读、SRAM 下载、Flash 操作、调试核命令）。
+面向支持 MCP 的通用智能体与开发工具的本地 stdio MCP，封装紫光同创 **Pango Design Suite 2024.2** 的工程创建、增量构建、比特流生成、日志和产物查询，以及基于官方 Tcl 批处理接口的板卡操作（JTAG 扫链/回读、SRAM 下载、Flash 操作、调试核命令）。
 
 当前实现不依赖第三方 Python 包，使用 Python 3.11 或更高版本即可启动。默认只允许操作 `--workspace` 指定的工作区。
 
